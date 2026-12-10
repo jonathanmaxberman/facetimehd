@@ -330,31 +330,55 @@ static void fthd_stop_firmware(struct fthd_private *dev_priv)
 static int fthd_hw_up(struct fthd_private *dev_priv);
 static void fthd_hw_down(struct fthd_private *dev_priv);
 
-static void fthd_pci_remove(struct pci_dev *pdev)
+/* Quiesce and free everything.  The caller must already have resumed the
+ * device and stopped autosuspend so fthd_hw_down() runs on live hardware. */
+static void fthd_pci_teardown(struct pci_dev *pdev, struct fthd_private *dev_priv)
 {
-	struct fthd_private *dev_priv;
-
-	dev_priv = pci_get_drvdata(pdev);
-	if (!dev_priv)
-		goto out;
-
-	/* Resume the device if runtime-suspended and stop runtime PM before
-	 * tearing everything down, so fthd_hw_down() runs on live hardware. */
-	/* Re-take the reference released in probe (and resume the device so the
-	 * teardown runs on live hardware).  Do NOT enable/disable runtime PM here
-	 * -- the PCI core owns that; touching it leaves the device wedged. */
-	pm_runtime_get_sync(&pdev->dev);
-	pm_runtime_dont_use_autosuspend(&pdev->dev);
-
 	pci_set_drvdata(pdev, NULL);
 
 	fthd_debugfs_exit(dev_priv);
 	fthd_v4l2_unregister(dev_priv);
 	fthd_hw_down(dev_priv);
 	kfree(dev_priv);
-	return;
-out:
-	pci_disable_device(pdev);
+}
+
+static void fthd_pci_remove(struct pci_dev *pdev)
+{
+	struct fthd_private *dev_priv;
+
+	dev_priv = pci_get_drvdata(pdev);
+	if (!dev_priv) {
+		pci_disable_device(pdev);
+		return;
+	}
+
+	/* The PCI core resumes the device and holds a runtime-PM reference across
+	 * ->remove(), so the device is already live.  Just restore the usage count
+	 * that probe() dropped with pm_runtime_put_autosuspend() -- get_noresume()
+	 * is the documented balance and avoids a redundant resume. */
+	pm_runtime_get_noresume(&pdev->dev);
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
+
+	fthd_pci_teardown(pdev, dev_priv);
+}
+
+static void fthd_pci_shutdown(struct pci_dev *pdev)
+{
+	struct fthd_private *dev_priv;
+
+	dev_priv = pci_get_drvdata(pdev);
+	if (!dev_priv) {
+		pci_disable_device(pdev);
+		return;
+	}
+
+	/* Unlike ->remove(), shutdown can arrive while the device is
+	 * runtime-suspended, so resume it (holding a reference) to be sure
+	 * fthd_hw_down() runs on live hardware. */
+	pm_runtime_get_sync(&pdev->dev);
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
+
+	fthd_pci_teardown(pdev, dev_priv);
 }
 
 static int fthd_pci_init(struct fthd_private *dev_priv)
@@ -643,7 +667,7 @@ static struct pci_driver fthd_pci_driver = {
 	.name = KBUILD_MODNAME,
 	.probe = fthd_pci_probe,
 	.remove = fthd_pci_remove,
-	.shutdown = fthd_pci_remove,
+	.shutdown = fthd_pci_shutdown,
 	.id_table = fthd_pci_id_table,
 #ifdef CONFIG_PM
 	.driver.pm = &fthd_pm_ops,
