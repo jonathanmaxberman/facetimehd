@@ -330,13 +330,12 @@ static void fthd_stop_firmware(struct fthd_private *dev_priv)
 static int fthd_hw_up(struct fthd_private *dev_priv);
 static void fthd_hw_down(struct fthd_private *dev_priv);
 
-/* Quiesce and free everything.  The caller must already have resumed the
- * device and stopped autosuspend so fthd_hw_down() runs on live hardware. */
+/* A resume attempt before removal or shutdown may have failed. */
 static void fthd_pci_teardown(struct pci_dev *pdev, struct fthd_private *dev_priv)
 {
-	pci_set_drvdata(pdev, NULL);
-
+	/* Drain debugfs users before dropping their driver data. */
 	fthd_debugfs_exit(dev_priv);
+	pci_set_drvdata(pdev, NULL);
 	fthd_v4l2_unregister(dev_priv);
 	fthd_hw_down(dev_priv);
 	kfree(dev_priv);
@@ -352,10 +351,7 @@ static void fthd_pci_remove(struct pci_dev *pdev)
 		return;
 	}
 
-	/* The PCI core resumes the device and holds a runtime-PM reference across
-	 * ->remove(), so the device is already live.  Just restore the usage count
-	 * that probe() dropped with pm_runtime_put_autosuspend() -- get_noresume()
-	 * is the documented balance and avoids a redundant resume. */
+	/* Balance the reference dropped in probe, even if resume failed. */
 	pm_runtime_get_noresume(&pdev->dev);
 	pm_runtime_dont_use_autosuspend(&pdev->dev);
 
@@ -372,13 +368,34 @@ static void fthd_pci_shutdown(struct pci_dev *pdev)
 		return;
 	}
 
-	/* Unlike ->remove(), shutdown can arrive while the device is
-	 * runtime-suspended, so resume it (holding a reference) to be sure
-	 * fthd_hw_down() runs on live hardware. */
-	pm_runtime_get_sync(&pdev->dev);
+	/* get_sync holds a reference even when the resume fails. */
+	if (pm_runtime_get_sync(&pdev->dev) < 0)
+		dev_warn(&pdev->dev, "Could not resume camera for shutdown\n");
 	pm_runtime_dont_use_autosuspend(&pdev->dev);
 
 	fthd_pci_teardown(pdev, dev_priv);
+}
+
+static void fthd_unmap_bars(struct fthd_private *dev_priv)
+{
+	if (dev_priv->s2_io) {
+		iounmap(dev_priv->s2_io);
+		dev_priv->s2_io = NULL;
+	}
+	if (dev_priv->s2_mem) {
+		iounmap(dev_priv->s2_mem);
+		dev_priv->s2_mem = NULL;
+	}
+	if (dev_priv->isp_io) {
+		iounmap(dev_priv->isp_io);
+		dev_priv->isp_io = NULL;
+	}
+}
+
+static void fthd_drain_irq(struct fthd_private *dev_priv)
+{
+	fthd_irq_uninstall(dev_priv);
+	cancel_work_sync(&dev_priv->irq_work);
 }
 
 static int fthd_pci_init(struct fthd_private *dev_priv)
@@ -430,10 +447,11 @@ static int fthd_pci_init(struct fthd_private *dev_priv)
 	return 0;
 
 fail_irq:
-	fthd_irq_uninstall(dev_priv);
+	fthd_drain_irq(dev_priv);
 fail_msi:
 	pci_disable_msi(pdev);
 fail_reserve:
+	fthd_unmap_bars(dev_priv);
 	pci_release_region(pdev, FTHD_PCI_S2_IO);
 	pci_release_region(pdev, FTHD_PCI_S2_MEM);
 	pci_release_region(pdev, FTHD_PCI_ISP_IO);
@@ -471,11 +489,24 @@ static int fthd_firmware_start(struct fthd_private *dev_priv)
 
 }
 
+/* All BAR users, including deferred IRQ work, must have stopped. */
+static void fthd_release_pci(struct fthd_private *dev_priv)
+{
+	struct pci_dev *pdev = dev_priv->pdev;
+
+	pci_disable_msi(pdev);
+	fthd_unmap_bars(dev_priv);
+	pci_release_region(pdev, FTHD_PCI_S2_IO);
+	pci_release_region(pdev, FTHD_PCI_S2_MEM);
+	pci_release_region(pdev, FTHD_PCI_ISP_IO);
+	pci_disable_device(pdev);
+}
+
 /* Power up and start the camera hardware: PCI, DMA buffers, ISP and firmware.
  * Called from probe() and from runtime/system resume. */
 static int fthd_hw_up(struct fthd_private *dev_priv)
 {
-	struct pci_dev *pdev = dev_priv->pdev;
+	bool isp_ready = false;
 	int ret;
 
 	ret = fthd_pci_init(dev_priv);
@@ -484,76 +515,49 @@ static int fthd_hw_up(struct fthd_private *dev_priv)
 
 	ret = fthd_buffer_init(dev_priv);
 	if (ret)
-		goto fail_pci;
+		goto fail;
 
 	ret = fthd_hw_init(dev_priv);
 	if (ret)
-		goto fail_buffer;
+		goto fail;
+	isp_ready = true;
 
 	ret = fthd_firmware_start(dev_priv);
 	if (ret)
-		goto fail_hw;
+		goto fail;
 
+	dev_priv->hw_active = true;
 	return 0;
 
-fail_hw:
-	fthd_hw_deinit(dev_priv);
-fail_buffer:
+fail:
+	if (isp_ready)
+		fthd_irq_disable(dev_priv);
+	fthd_drain_irq(dev_priv);
+	if (isp_ready) {
+		isp_uninit(dev_priv);
+		fthd_hw_deinit(dev_priv);
+	} else {
+		isp_release_resources(dev_priv);
+	}
 	fthd_buffer_exit(dev_priv);
-fail_pci:
-	fthd_irq_uninstall(dev_priv);
-	pci_disable_msi(pdev);
-	if (dev_priv->s2_io) {
-		iounmap(dev_priv->s2_io);
-		dev_priv->s2_io = NULL;
-	}
-	if (dev_priv->s2_mem) {
-		iounmap(dev_priv->s2_mem);
-		dev_priv->s2_mem = NULL;
-	}
-	if (dev_priv->isp_io) {
-		iounmap(dev_priv->isp_io);
-		dev_priv->isp_io = NULL;
-	}
-	pci_release_region(pdev, FTHD_PCI_S2_IO);
-	pci_release_region(pdev, FTHD_PCI_S2_MEM);
-	pci_release_region(pdev, FTHD_PCI_ISP_IO);
-	pci_disable_device(pdev);
+	fthd_release_pci(dev_priv);
 	return ret;
 }
 
-/* Stop and power down the camera hardware, reverse of fthd_hw_up().  Leaves
- * dev_priv and the V4L2 registration intact.  Called from runtime/system
- * suspend and from remove(). */
+/* Only a completed bring-up owns hardware that we can shut down. */
 static void fthd_hw_down(struct fthd_private *dev_priv)
 {
-	struct pci_dev *pdev = dev_priv->pdev;
+	if (!dev_priv->hw_active)
+		return;
 
+	dev_priv->hw_active = false;
 	fthd_stop_firmware(dev_priv);
-	fthd_irq_uninstall(dev_priv);
-	cancel_work_sync(&dev_priv->irq_work);
+	fthd_irq_disable(dev_priv);
+	fthd_drain_irq(dev_priv);
 	isp_uninit(dev_priv);
 	fthd_hw_deinit(dev_priv);
 	fthd_buffer_exit(dev_priv);
-	pci_disable_msi(pdev);
-
-	if (dev_priv->s2_io) {
-		iounmap(dev_priv->s2_io);
-		dev_priv->s2_io = NULL;
-	}
-	if (dev_priv->s2_mem) {
-		iounmap(dev_priv->s2_mem);
-		dev_priv->s2_mem = NULL;
-	}
-	if (dev_priv->isp_io) {
-		iounmap(dev_priv->isp_io);
-		dev_priv->isp_io = NULL;
-	}
-
-	pci_release_region(pdev, FTHD_PCI_S2_IO);
-	pci_release_region(pdev, FTHD_PCI_S2_MEM);
-	pci_release_region(pdev, FTHD_PCI_ISP_IO);
-	pci_disable_device(pdev);
+	fthd_release_pci(dev_priv);
 }
 
 static int fthd_pci_probe(struct pci_dev *pdev,
@@ -613,6 +617,7 @@ fail_v4l2:
 fail_hw:
 	fthd_hw_down(dev_priv);
 fail_work:
+	pci_set_drvdata(pdev, NULL);
 	cancel_work_sync(&dev_priv->irq_work);
 	kfree(dev_priv);
 	return ret;

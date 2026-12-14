@@ -125,6 +125,7 @@ void iommu_free(struct fthd_private *dev_priv, struct iommu_obj *obj)
 static void iommu_allocator_destroy(struct fthd_private *dev_priv)
 {
 	kfree(dev_priv->iommu);
+	dev_priv->iommu = NULL;
 }
 
 int fthd_buffer_init(struct fthd_private *dev_priv)

@@ -54,6 +54,7 @@ struct fw_channel {
 struct fthd_private {
 	struct pci_dev *pdev;
 	unsigned int dma_mask;
+	bool hw_active;
 
 	struct v4l2_device v4l2_dev;
 	struct video_device *videodev;
@@ -91,6 +92,7 @@ struct fthd_private {
 	struct isp_mem_obj *set_file;
 	struct isp_mem_obj *ipc_queue;
 	struct isp_mem_obj *heap;
+	struct isp_mem_obj *fw_args;
 
 	/* Firmware channels */
 	int num_channels;

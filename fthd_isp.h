@@ -709,6 +709,7 @@ struct fthd_isp_debug_cmd {
 #define to_isp_mem_obj(x) container_of((x), struct isp_mem_obj, base)
 
 extern int isp_init(struct fthd_private *dev_priv);
+extern void isp_release_resources(struct fthd_private *dev_priv);
 extern int isp_uninit(struct fthd_private *dev_priv);
 
 extern int isp_mem_init(struct fthd_private *dev_priv);

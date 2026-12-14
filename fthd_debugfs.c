@@ -10,6 +10,7 @@
 #include <linux/kernel.h>
 #include <linux/spinlock.h>
 #include <linux/debugfs.h>
+#include <linux/pm_runtime.h>
 #include "fthd_drv.h"
 #include "fthd_debugfs.h"
 #include "fthd_isp.h"
@@ -77,7 +78,13 @@ static ssize_t fthd_store_debug(struct file *file, const char __user *user_buf,
 		return -EINVAL;
 	cmd.show_errors = 1;
 
+	ret = pm_runtime_resume_and_get(&dev_priv->pdev->dev);
+	if (ret < 0)
+		return ret;
+
 	ret = fthd_isp_debug_cmd(dev_priv, opcode, &cmd, sizeof(cmd), NULL);
+	pm_runtime_mark_last_busy(&dev_priv->pdev->dev);
+	pm_runtime_put_autosuspend(&dev_priv->pdev->dev);
 	if (ret)
 		return ret;
 
@@ -86,12 +93,24 @@ static ssize_t fthd_store_debug(struct file *file, const char __user *user_buf,
 
 
 static int seq_channel_read(struct seq_file *seq, struct fthd_private *dev_priv,
-			struct fw_channel *chan)
+			    struct fw_channel **slot)
 {
-	int i;
+	struct device *dev = &dev_priv->pdev->dev;
+	struct fw_channel *chan;
+	int ret, i;
 	char pos;
 	u32 entry;
 
+	/* Resume can replace all channels. Resolve the slot only afterwards. */
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return ret;
+
+	chan = *slot;
+	if (!chan) {
+		ret = -ENODEV;
+		goto out;
+	}
 	spin_lock_irq(&chan->lock);
 	for( i = 0; i < chan->size; i++) {
 		if (chan->ringbuf.idx == i)
@@ -106,56 +125,59 @@ static int seq_channel_read(struct seq_file *seq, struct fthd_private *dev_priv,
 			   FTHD_S2_MEM_READ(entry + FTHD_RINGBUF_RESPONSE_SIZE));
 	}
 	spin_unlock_irq(&chan->lock);
-	return 0;
+out:
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
+	return ret;
 }
 
 static int seq_channel_terminal_read(struct seq_file *seq, void *data)
 
 {
 	struct fthd_private *dev_priv = dev_get_drvdata(seq->private);
-	return seq_channel_read(seq, dev_priv, dev_priv->channel_terminal);
+	return seq_channel_read(seq, dev_priv, &dev_priv->channel_terminal);
 }
 
 static int seq_channel_sharedmalloc_read(struct seq_file *seq, void *data)
 
 {
 	struct fthd_private *dev_priv = dev_get_drvdata(seq->private);
-	return seq_channel_read(seq, dev_priv, dev_priv->channel_shared_malloc);
+	return seq_channel_read(seq, dev_priv, &dev_priv->channel_shared_malloc);
 }
 
 static int seq_channel_io_read(struct seq_file *seq, void *data)
 
 {
 	struct fthd_private *dev_priv = dev_get_drvdata(seq->private);
-	return seq_channel_read(seq, dev_priv, dev_priv->channel_io);
+	return seq_channel_read(seq, dev_priv, &dev_priv->channel_io);
 }
 
 static int seq_channel_io_t2h_read(struct seq_file *seq, void *data)
 
 {
 	struct fthd_private *dev_priv = dev_get_drvdata(seq->private);
-	return seq_channel_read(seq, dev_priv, dev_priv->channel_io_t2h);
+	return seq_channel_read(seq, dev_priv, &dev_priv->channel_io_t2h);
 }
 
 static int seq_channel_buf_h2t_read(struct seq_file *seq, void *data)
 
 {
 	struct fthd_private *dev_priv = dev_get_drvdata(seq->private);
-	return seq_channel_read(seq, dev_priv, dev_priv->channel_buf_h2t);
+	return seq_channel_read(seq, dev_priv, &dev_priv->channel_buf_h2t);
 }
 
 static int seq_channel_buf_t2h_read(struct seq_file *seq, void *data)
 
 {
 	struct fthd_private *dev_priv = dev_get_drvdata(seq->private);
-	return seq_channel_read(seq, dev_priv, dev_priv->channel_buf_t2h);
+	return seq_channel_read(seq, dev_priv, &dev_priv->channel_buf_t2h);
 }
 
 static int seq_channel_debug_read(struct seq_file *seq, void *data)
 
 {
 	struct fthd_private *dev_priv = dev_get_drvdata(seq->private);
-	return seq_channel_read(seq, dev_priv, dev_priv->channel_debug);
+	return seq_channel_read(seq, dev_priv, &dev_priv->channel_debug);
 }
 
 static const struct file_operations fops_debug = {

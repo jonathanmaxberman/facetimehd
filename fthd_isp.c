@@ -61,7 +61,7 @@ struct isp_mem_obj *isp_mem_create(struct fthd_private *dev_priv,
 			"Failed to allocate resource (size: %Ld, start: %Ld, end: %Ld)\n",
 			size, root->start, root->end);
 		kfree(obj);
-		obj = NULL;
+		return NULL;
 	}
 
 	obj->offset = obj->base.start - root->start;
@@ -191,6 +191,14 @@ static void isp_free_channel_info(struct fthd_private *priv)
 	}
 	kfree(priv->channels);
 	priv->channels = NULL;
+	priv->num_channels = 0;
+	priv->channel_terminal = NULL;
+	priv->channel_io = NULL;
+	priv->channel_debug = NULL;
+	priv->channel_buf_h2t = NULL;
+	priv->channel_buf_t2h = NULL;
+	priv->channel_shared_malloc = NULL;
+	priv->channel_io_t2h = NULL;
 }
 
 static struct fw_channel *isp_get_chan_index(struct fthd_private *priv, const char *name)
@@ -471,6 +479,23 @@ int isp_powerdown(struct fthd_private *dev_priv)
 	return 0;
 }
 
+/* The firmware queue, heap and argument objects belong to one ISP boot. */
+void isp_release_resources(struct fthd_private *dev_priv)
+{
+	isp_free_channel_info(dev_priv);
+	isp_free_set_file(dev_priv);
+	isp_mem_destroy(dev_priv->fw_args);
+	dev_priv->fw_args = NULL;
+	isp_mem_destroy(dev_priv->heap);
+	dev_priv->heap = NULL;
+	isp_mem_destroy(dev_priv->ipc_queue);
+	dev_priv->ipc_queue = NULL;
+	isp_mem_destroy(dev_priv->firmware);
+	dev_priv->firmware = NULL;
+	kfree(dev_priv->mem);
+	dev_priv->mem = NULL;
+}
+
 int isp_uninit(struct fthd_private *dev_priv)
 {
 	FTHD_ISP_REG_WRITE(0x00000000, 0x40004);
@@ -497,10 +522,7 @@ int isp_uninit(struct fthd_private *dev_priv)
 	FTHD_ISP_REG_WRITE(0, 0xc0024);
 
 	FTHD_ISP_REG_WRITE(0xffffffff, ISP_IRQ_CLEAR);
-	isp_free_channel_info(dev_priv);
-	isp_free_set_file(dev_priv);
-	isp_mem_destroy(dev_priv->firmware);
-	kfree(dev_priv->mem);
+	isp_release_resources(dev_priv);
 	return 0;
 }
 
@@ -604,6 +626,10 @@ int fthd_isp_cmd_set_loadfile(struct fthd_private *dev_priv)
 	BUG_ON(dev_priv->set_file);
 
 	file = isp_mem_create(dev_priv, FTHD_MEM_SET_FILE, fw->size);
+	if (!file) {
+		release_firmware(fw);
+		return -ENOMEM;
+	}
 	FTHD_S2_MEMCPY_TOIO(file->offset, fw->data, fw->size);
 
 	release_firmware(fw);
@@ -1425,6 +1451,7 @@ int isp_init(struct fthd_private *dev_priv)
 	fw_queue = isp_mem_create(dev_priv, FTHD_MEM_FW_QUEUE, queue_size);
 	if (!fw_queue)
 		return -ENOMEM;
+	dev_priv->ipc_queue = fw_queue;
 
 	/* Firmware heap max size is 4mb */
 	heap_size = FTHD_ISP_REG_READ(ISP_FW_HEAP_SIZE);
@@ -1454,6 +1481,7 @@ int isp_init(struct fthd_private *dev_priv)
 		heap = isp_mem_create(dev_priv, FTHD_MEM_HEAP, heap_size);
 		if (!heap)
 			return -ENOMEM;
+		dev_priv->heap = heap;
 
 		FTHD_ISP_REG_WRITE(0, ISP_FW_CHAN_CTRL);
 
@@ -1472,6 +1500,7 @@ int isp_init(struct fthd_private *dev_priv)
 		fw_args = isp_mem_create(dev_priv, FTHD_MEM_FW_ARGS, sizeof(struct isp_fw_args));
 		if (!fw_args)
 			return -ENOMEM;
+		dev_priv->fw_args = fw_args;
 
 		fw_args_data.__unknown = 2;
 		fw_args_data.fw_arg = 0;
