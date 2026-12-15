@@ -411,7 +411,7 @@ static int fthd_v4l2_open(struct file *filp)
 
 	/* Resume the camera (runtime_resume -> fthd_hw_up) and hold a runtime-PM
 	 * reference for as long as this handle stays open. */
-	ret = pm_runtime_resume_and_get(&dev_priv->pdev->dev);
+	ret = fthd_pm_resume_and_get(&dev_priv->pdev->dev);
 	if (ret < 0)
 		return ret;
 
