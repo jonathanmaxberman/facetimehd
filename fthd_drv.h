@@ -22,6 +22,21 @@
 #include "fthd_ringbuf.h"
 #include "fthd_buffer.h"
 #include "fthd_v4l2.h"
+#include <linux/pm_runtime.h>
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+/* pm_runtime_resume_and_get() was added in 5.10 (commit dd8088d5a896).  The
+ * driver supports 4.4+, so provide the documented equivalent for older
+ * kernels: pm_runtime_get_sync() with a put_noidle() on the error path. */
+static inline int pm_runtime_resume_and_get(struct device *dev)
+{
+	int ret = pm_runtime_get_sync(dev);
+
+	if (ret < 0)
+		pm_runtime_put_noidle(dev);
+	return ret;
+}
+#endif
 
 #define FTHD_PCI_S2_IO  0
 #define FTHD_PCI_S2_MEM 2
