@@ -447,6 +447,7 @@ static void isp_free_set_file(struct fthd_private *dev_priv)
 {
 	if (dev_priv->set_file)
 		isp_mem_destroy(dev_priv->set_file);
+        dev_priv->set_file = NULL;
 }
 
 int isp_powerdown(struct fthd_private *dev_priv)

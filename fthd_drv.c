@@ -368,14 +368,19 @@ static void fthd_pci_shutdown(struct pci_dev *pdev)
 
 	dev_priv = pci_get_drvdata(pdev);
 	if (!dev_priv) {
-		pci_disable_device(pdev);
+		return;
+	}
+
+	/* If runtime resume was refused during shutdown,
+	 * the camera hardware is already powered down. */
+	if (pm_runtime_status_suspended(&pdev->dev)) {
+		dev_info(&pdev->dev, "shutdown: camera already suspended\n");
 		return;
 	}
 
 	/* Unlike ->remove(), shutdown can arrive while the device is
 	 * runtime-suspended, so resume it (holding a reference) to be sure
 	 * fthd_hw_down() runs on live hardware. */
-	pm_runtime_get_sync(&pdev->dev);
 	pm_runtime_dont_use_autosuspend(&pdev->dev);
 
 	fthd_pci_teardown(pdev, dev_priv);
@@ -647,6 +652,19 @@ static int fthd_runtime_resume(struct device *dev)
 
 	if (!dev_priv)
 		return 0;
+
+
+	/* The PCI core may resume the device before calling ->shutdown().
+	 * Do not restart the ISP or request firmware at this point. */
+	switch (READ_ONCE(system_state)) {
+	case SYSTEM_HALT:
+	case SYSTEM_POWER_OFF:
+	case SYSTEM_RESTART:
+		dev_info(dev, "skipping runtime resume during shutdown\n");
+        	return -ESHUTDOWN;
+	default:
+		break;
+	}
 
 	return fthd_hw_up(dev_priv);
 }
