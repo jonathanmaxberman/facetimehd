@@ -31,6 +31,26 @@
 #include "fthd_v4l2.h"
 #include "fthd_debugfs.h"
 
+static void fthd_pci_release_mem(struct fthd_private *dev_priv)
+{
+	if (dev_priv->s2_io) {
+		iounmap(dev_priv->s2_io);
+		dev_priv->s2_io = NULL;
+	}
+	if (dev_priv->s2_mem) {
+		iounmap(dev_priv->s2_mem);
+		dev_priv->s2_mem = NULL;
+	}
+	if (dev_priv->isp_io) {
+		iounmap(dev_priv->isp_io);
+		dev_priv->isp_io = NULL;
+	}
+
+	pci_release_region(dev_priv->pdev, FTHD_PCI_S2_IO);
+	pci_release_region(dev_priv->pdev, FTHD_PCI_S2_MEM);
+	pci_release_region(dev_priv->pdev, FTHD_PCI_ISP_IO);
+}
+
 static int fthd_pci_reserve_mem(struct fthd_private *dev_priv)
 {
 	unsigned long start;
@@ -76,6 +96,12 @@ static int fthd_pci_reserve_mem(struct fthd_private *dev_priv)
 	dev_priv->isp_io = ioremap(start, len);
 	dev_priv->isp_io_len = len;
 
+	if (!dev_priv->s2_io || !dev_priv->s2_mem || !dev_priv->isp_io) {
+		dev_err(&dev_priv->pdev->dev, "Failed to map PCI resources\n");
+		fthd_pci_release_mem(dev_priv);
+		return -ENOMEM;
+	}
+
 	pr_debug("Allocated S2 regs (BAR %d). %u bytes at 0x%p\n",
 		 FTHD_PCI_S2_IO, dev_priv->s2_io_len, dev_priv->s2_io);
 
@@ -88,9 +114,10 @@ static int fthd_pci_reserve_mem(struct fthd_private *dev_priv)
 	return 0;
 }
 
-static void sharedmalloc_handler(struct fthd_private *dev_priv,
-				 struct fw_channel *chan,
-				 u32 entry)
+/* Returns an error if the request was left in the ring without a reply */
+static int sharedmalloc_handler(struct fthd_private *dev_priv,
+				struct fw_channel *chan,
+				u32 entry)
 {
 	u32 request_size, response_size, address;
 	struct isp_mem_obj *obj;
@@ -110,10 +137,10 @@ static void sharedmalloc_handler(struct fthd_private *dev_priv,
 			pr_err("%s: fthd_channel_ringbuf_send: %d\n", __FUNCTION__, ret);
 	} else {
 		if (!request_size)
-			return;
+			return -EINVAL;
 		obj = isp_mem_create(dev_priv, FTHD_MEM_SHAREDMALLOC, request_size + 64);
 		if (!obj)
-			return;
+			return -ENOMEM;
 
 		pr_debug("Firmware allocated %d bytes at %08lx (tag %c%c%c%c)\n", request_size, obj->offset,
 			 response_size >> 24,response_size >> 16,
@@ -125,6 +152,7 @@ static void sharedmalloc_handler(struct fthd_private *dev_priv,
 
 	}
 
+	return 0;
 }
 
 
@@ -206,7 +234,14 @@ static void fthd_handle_irq(struct fthd_private *dev_priv, struct fw_channel *ch
 	while((entry = fthd_channel_ringbuf_receive(dev_priv, chan)) != (u32)-1) {
 		pr_debug("channel %s: message available, address %08x\n", chan->name, FTHD_S2_MEM_READ(entry + FTHD_RINGBUF_ADDRESS_FLAGS));
 		if (chan == dev_priv->channel_shared_malloc) {
-			sharedmalloc_handler(dev_priv, chan, entry);
+			ret = sharedmalloc_handler(dev_priv, chan, entry);
+			if (ret) {
+				/* Only a reply advances the ring, so we would
+				 * get the same entry again */
+				dev_err_ratelimited(&dev_priv->pdev->dev,
+						    "firmware memory request failed: %d\n", ret);
+				return;
+			}
 		} else if (chan == dev_priv->channel_terminal) {
 			terminal_handler(dev_priv, chan, entry);
 			ret = fthd_channel_ringbuf_send(dev_priv, chan, 0, 0, 0, NULL);
@@ -223,6 +258,8 @@ static void fthd_handle_irq(struct fthd_private *dev_priv, struct fw_channel *ch
 static void fthd_irq_uninstall(struct fthd_private *dev_priv)
 {
 	free_irq(dev_priv->pdev->irq, dev_priv);
+	/* The handler can no longer queue work. */
+	cancel_work_sync(&dev_priv->irq_work);
 }
 
 static void fthd_irq_work(struct work_struct *work)
@@ -231,9 +268,9 @@ static void fthd_irq_work(struct work_struct *work)
 	struct fw_channel *chan;
 
 	u32 pending;
-	int i = 0;
+	int i, loops;
 
-	while(i++ < 500) {
+	for (loops = 0; loops < 500; loops++) {
 		spin_lock_irq(&dev_priv->io_lock);
 		pending = FTHD_ISP_REG_READ(ISP_IRQ_STATUS);
 		spin_unlock_irq(&dev_priv->io_lock);
@@ -258,9 +295,11 @@ static void fthd_irq_work(struct work_struct *work)
 		}
 	}
 
-	if (i >= 500) {
+	if (loops == 500) {
 		dev_err(&dev_priv->pdev->dev, "irq stuck, disabling\n");
-		fthd_irq_uninstall(dev_priv);
+		/* Only teardown may free the IRQ and wait for this worker. */
+		fthd_irq_disable(dev_priv);
+		return;
 	}
 	pci_write_config_dword(dev_priv->pdev, 0x94, 0x200);
 }
@@ -315,7 +354,7 @@ static int fthd_pci_set_dma_mask(struct fthd_private *dev_priv,
 
 static void fthd_stop_firmware(struct fthd_private *dev_priv)
 {
-		fthd_isp_cmd_stop(dev_priv);
+	fthd_isp_cmd_stop(dev_priv);
 	isp_powerdown(dev_priv);
 }
 
@@ -346,10 +385,8 @@ static void fthd_pci_remove(struct pci_dev *pdev)
 	struct fthd_private *dev_priv;
 
 	dev_priv = pci_get_drvdata(pdev);
-	if (!dev_priv) {
-		pci_disable_device(pdev);
+	if (!dev_priv)
 		return;
-	}
 
 	/* Balance the reference dropped in probe, even if resume failed. */
 	pm_runtime_get_noresume(&pdev->dev);
@@ -363,10 +400,8 @@ static void fthd_pci_shutdown(struct pci_dev *pdev)
 	struct fthd_private *dev_priv;
 
 	dev_priv = pci_get_drvdata(pdev);
-	if (!dev_priv) {
-		pci_disable_device(pdev);
+	if (!dev_priv)
 		return;
-	}
 
 	/* get_sync holds a reference even when the resume fails. */
 	if (pm_runtime_get_sync(&pdev->dev) < 0)
@@ -374,28 +409,6 @@ static void fthd_pci_shutdown(struct pci_dev *pdev)
 	pm_runtime_dont_use_autosuspend(&pdev->dev);
 
 	fthd_pci_teardown(pdev, dev_priv);
-}
-
-static void fthd_unmap_bars(struct fthd_private *dev_priv)
-{
-	if (dev_priv->s2_io) {
-		iounmap(dev_priv->s2_io);
-		dev_priv->s2_io = NULL;
-	}
-	if (dev_priv->s2_mem) {
-		iounmap(dev_priv->s2_mem);
-		dev_priv->s2_mem = NULL;
-	}
-	if (dev_priv->isp_io) {
-		iounmap(dev_priv->isp_io);
-		dev_priv->isp_io = NULL;
-	}
-}
-
-static void fthd_drain_irq(struct fthd_private *dev_priv)
-{
-	fthd_irq_uninstall(dev_priv);
-	cancel_work_sync(&dev_priv->irq_work);
 }
 
 static int fthd_pci_init(struct fthd_private *dev_priv)
@@ -443,18 +456,14 @@ static int fthd_pci_init(struct fthd_private *dev_priv)
 #endif
 
 	pci_set_master(pdev);
-	pci_set_drvdata(pdev, dev_priv);
 	return 0;
 
 fail_irq:
-	fthd_drain_irq(dev_priv);
+	fthd_irq_uninstall(dev_priv);
 fail_msi:
 	pci_disable_msi(pdev);
 fail_reserve:
-	fthd_unmap_bars(dev_priv);
-	pci_release_region(pdev, FTHD_PCI_S2_IO);
-	pci_release_region(pdev, FTHD_PCI_S2_MEM);
-	pci_release_region(pdev, FTHD_PCI_ISP_IO);
+	fthd_pci_release_mem(dev_priv);
 fail_enable:
 	pci_disable_device(pdev);
 	return ret;
@@ -489,16 +498,25 @@ static int fthd_firmware_start(struct fthd_private *dev_priv)
 
 }
 
-/* All BAR users, including deferred IRQ work, must have stopped. */
-static void fthd_release_pci(struct fthd_private *dev_priv)
+/* Shared by failed bring-up and normal suspend after PCI setup. */
+static void fthd_hw_release(struct fthd_private *dev_priv)
 {
 	struct pci_dev *pdev = dev_priv->pdev;
 
+	if (dev_priv->isp_started)
+		fthd_irq_disable(dev_priv);
+	fthd_irq_uninstall(dev_priv);
+
+	if (dev_priv->isp_started) {
+		isp_uninit(dev_priv);
+		fthd_hw_deinit(dev_priv);
+		dev_priv->isp_started = false;
+	} else {
+		isp_release_resources(dev_priv);
+	}
+	fthd_buffer_exit(dev_priv);
 	pci_disable_msi(pdev);
-	fthd_unmap_bars(dev_priv);
-	pci_release_region(pdev, FTHD_PCI_S2_IO);
-	pci_release_region(pdev, FTHD_PCI_S2_MEM);
-	pci_release_region(pdev, FTHD_PCI_ISP_IO);
+	fthd_pci_release_mem(dev_priv);
 	pci_disable_device(pdev);
 }
 
@@ -506,7 +524,6 @@ static void fthd_release_pci(struct fthd_private *dev_priv)
  * Called from probe() and from runtime/system resume. */
 static int fthd_hw_up(struct fthd_private *dev_priv)
 {
-	bool isp_ready = false;
 	int ret;
 
 	ret = fthd_pci_init(dev_priv);
@@ -520,7 +537,6 @@ static int fthd_hw_up(struct fthd_private *dev_priv)
 	ret = fthd_hw_init(dev_priv);
 	if (ret)
 		goto fail;
-	isp_ready = true;
 
 	ret = fthd_firmware_start(dev_priv);
 	if (ret)
@@ -530,21 +546,11 @@ static int fthd_hw_up(struct fthd_private *dev_priv)
 	return 0;
 
 fail:
-	if (isp_ready)
-		fthd_irq_disable(dev_priv);
-	fthd_drain_irq(dev_priv);
-	if (isp_ready) {
-		isp_uninit(dev_priv);
-		fthd_hw_deinit(dev_priv);
-	} else {
-		isp_release_resources(dev_priv);
-	}
-	fthd_buffer_exit(dev_priv);
-	fthd_release_pci(dev_priv);
+	fthd_hw_release(dev_priv);
 	return ret;
 }
 
-/* Only a completed bring-up owns hardware that we can shut down. */
+/* Only a completed bring-up can accept firmware stop commands. */
 static void fthd_hw_down(struct fthd_private *dev_priv)
 {
 	if (!dev_priv->hw_active)
@@ -552,12 +558,7 @@ static void fthd_hw_down(struct fthd_private *dev_priv)
 
 	dev_priv->hw_active = false;
 	fthd_stop_firmware(dev_priv);
-	fthd_irq_disable(dev_priv);
-	fthd_drain_irq(dev_priv);
-	isp_uninit(dev_priv);
-	fthd_hw_deinit(dev_priv);
-	fthd_buffer_exit(dev_priv);
-	fthd_release_pci(dev_priv);
+	fthd_hw_release(dev_priv);
 }
 
 static int fthd_pci_probe(struct pci_dev *pdev,
@@ -588,10 +589,11 @@ static int fthd_pci_probe(struct pci_dev *pdev,
 	INIT_WORK(&dev_priv->irq_work, fthd_irq_work);
 
 	dev_priv->pdev = pdev;
+	pci_set_drvdata(pdev, dev_priv);
 
 	ret = fthd_hw_up(dev_priv);
 	if (ret)
-		goto fail_work;
+		goto fail_free;
 
 	ret = fthd_v4l2_register(dev_priv);
 	if (ret)
@@ -616,9 +618,8 @@ fail_v4l2:
 	fthd_v4l2_unregister(dev_priv);
 fail_hw:
 	fthd_hw_down(dev_priv);
-fail_work:
+fail_free:
 	pci_set_drvdata(pdev, NULL);
-	cancel_work_sync(&dev_priv->irq_work);
 	kfree(dev_priv);
 	return ret;
 }

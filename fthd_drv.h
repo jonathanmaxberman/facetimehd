@@ -69,7 +69,8 @@ struct fw_channel {
 struct fthd_private {
 	struct pci_dev *pdev;
 	unsigned int dma_mask;
-	bool hw_active;
+	bool isp_started;	/* ISP needs a reset even if its handshake fails */
+	bool hw_active;		/* Firmware startup completed */
 
 	struct v4l2_device v4l2_dev;
 	struct video_device *videodev;
