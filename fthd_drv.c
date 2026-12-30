@@ -107,9 +107,10 @@ static int fthd_pci_reserve_mem(struct fthd_private *dev_priv)
 	return 0;
 }
 
-static void sharedmalloc_handler(struct fthd_private *dev_priv,
-				 struct fw_channel *chan,
-				 u32 entry)
+/* Returns an error if the request was left in the ring without a reply */
+static int sharedmalloc_handler(struct fthd_private *dev_priv,
+				struct fw_channel *chan,
+				u32 entry)
 {
 	u32 request_size, response_size, address;
 	struct isp_mem_obj *obj;
@@ -129,10 +130,10 @@ static void sharedmalloc_handler(struct fthd_private *dev_priv,
 			pr_err("%s: fthd_channel_ringbuf_send: %d\n", __FUNCTION__, ret);
 	} else {
 		if (!request_size)
-			return;
+			return -EINVAL;
 		obj = isp_mem_create(dev_priv, FTHD_MEM_SHAREDMALLOC, request_size + 64);
 		if (!obj)
-			return;
+			return -ENOMEM;
 
 		pr_debug("Firmware allocated %d bytes at %08lx (tag %c%c%c%c)\n", request_size, obj->offset,
 			 response_size >> 24,response_size >> 16,
@@ -144,6 +145,7 @@ static void sharedmalloc_handler(struct fthd_private *dev_priv,
 
 	}
 
+	return 0;
 }
 
 
@@ -225,7 +227,14 @@ static void fthd_handle_irq(struct fthd_private *dev_priv, struct fw_channel *ch
 	while((entry = fthd_channel_ringbuf_receive(dev_priv, chan)) != (u32)-1) {
 		pr_debug("channel %s: message available, address %08x\n", chan->name, FTHD_S2_MEM_READ(entry + FTHD_RINGBUF_ADDRESS_FLAGS));
 		if (chan == dev_priv->channel_shared_malloc) {
-			sharedmalloc_handler(dev_priv, chan, entry);
+			ret = sharedmalloc_handler(dev_priv, chan, entry);
+			if (ret) {
+				/* Only a reply advances the ring, so we would
+				 * get the same entry again */
+				dev_err_ratelimited(&dev_priv->pdev->dev,
+						    "firmware memory request failed: %d\n", ret);
+				return;
+			}
 		} else if (chan == dev_priv->channel_terminal) {
 			terminal_handler(dev_priv, chan, entry);
 			ret = fthd_channel_ringbuf_send(dev_priv, chan, 0, 0, 0, NULL);
@@ -283,6 +292,7 @@ static void fthd_irq_work(struct work_struct *work)
 		dev_err(&dev_priv->pdev->dev, "irq stuck, disabling\n");
 		/* Only mask it here, the remove path still has to free it */
 		disable_irq(dev_priv->pdev->irq);
+		return;
 	}
 	pci_write_config_dword(dev_priv->pdev, 0x94, 0x200);
 }
@@ -357,6 +367,7 @@ static void fthd_pci_remove(struct pci_dev *pdev)
 
 	fthd_stop_firmware(dev_priv);
 
+	fthd_irq_disable(dev_priv);
 	fthd_irq_uninstall(dev_priv);
 
 	isp_uninit(dev_priv);
@@ -519,6 +530,7 @@ fail_firmware:
 	fthd_stop_firmware(dev_priv);
 fail_hw:
 	/* irq_work uses the channels and buffers, stop it before freeing them */
+	fthd_irq_disable(dev_priv);
 	fthd_irq_uninstall(dev_priv);
 	isp_uninit(dev_priv);
 	fthd_hw_deinit(dev_priv);
