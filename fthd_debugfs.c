@@ -78,7 +78,7 @@ static ssize_t fthd_store_debug(struct file *file, const char __user *user_buf,
 		return -EINVAL;
 	cmd.show_errors = 1;
 
-	ret = pm_runtime_resume_and_get(&dev_priv->pdev->dev);
+	ret = fthd_pm_resume_and_get(&dev_priv->pdev->dev);
 	if (ret < 0)
 		return ret;
 
@@ -102,7 +102,7 @@ static int seq_channel_read(struct seq_file *seq, struct fthd_private *dev_priv,
 	u32 entry;
 
 	/* Resume can replace all channels. Resolve the slot only afterwards. */
-	ret = pm_runtime_resume_and_get(dev);
+	ret = fthd_pm_resume_and_get(dev);
 	if (ret < 0)
 		return ret;
 

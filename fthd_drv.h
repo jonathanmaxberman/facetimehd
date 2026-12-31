@@ -24,19 +24,29 @@
 #include "fthd_v4l2.h"
 #include <linux/pm_runtime.h>
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
-/* pm_runtime_resume_and_get() was added in 5.10 (commit dd8088d5a896).  The
- * driver supports 4.4+, so provide the documented equivalent for older
- * kernels: pm_runtime_get_sync() with a put_noidle() on the error path. */
-static inline int pm_runtime_resume_and_get(struct device *dev)
+/* pm_runtime_resume_and_get() was added in 5.10 (commit dd8088d5a896), but
+ * some pre-5.10 distro kernels (e.g. Ubuntu 5.4.0-216) backport it, so a
+ * version-guarded redefinition of the same name breaks the build there.
+ * Use a driver-local wrapper instead: call the kernel helper on 5.10+ and
+ * provide the documented get_sync()/put_noidle() equivalent below it.
+ * Normalise success to 0 -- pm_runtime_get_sync() returns 1 when the device
+ * is already active, and callers such as seq_channel_read() forward the value
+ * to seq_file, which treats a positive return as SEQ_SKIP and drops the
+ * output. */
+static inline int fthd_pm_resume_and_get(struct device *dev)
 {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+	return pm_runtime_resume_and_get(dev);
+#else
 	int ret = pm_runtime_get_sync(dev);
 
-	if (ret < 0)
+	if (ret < 0) {
 		pm_runtime_put_noidle(dev);
-	return ret;
-}
+		return ret;
+	}
+	return 0;
 #endif
+}
 
 #define FTHD_PCI_S2_IO  0
 #define FTHD_PCI_S2_MEM 2
